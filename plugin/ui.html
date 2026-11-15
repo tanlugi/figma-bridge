@@ -1,0 +1,172 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 12px; font: 12px/1.4 Inter, system-ui, sans-serif; color: var(--figma-color-text, #222); background: var(--figma-color-bg, #fff); }
+      .row { display: flex; align-items: center; gap: 8px; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: #999; flex: none; }
+      .dot.ready { background: #1bc47d; }
+      .dot.busy { background: #f5a623; }
+      .dot.bad { background: #f24822; }
+      #state { font-weight: 600; }
+      .muted { color: var(--figma-color-text-secondary, #777); }
+      .block { margin-top: 10px; }
+      .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      label { display: block; margin-bottom: 4px; }
+      input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--figma-color-border, #ccc); border-radius: 4px; background: var(--figma-color-bg, #fff); color: inherit; font: inherit; }
+      button { height: 28px; padding: 0 12px; border: 0; border-radius: 4px; background: var(--figma-color-bg-brand, #0d99ff); color: var(--figma-color-text-onbrand, #fff); font: inherit; font-weight: 600; cursor: pointer; }
+      button.plain { background: transparent; color: var(--figma-color-text-brand, #0d99ff); padding: 0; height: auto; }
+    </style>
+  </head>
+  <body>
+    <div class="row"><span id="dot" class="dot"></span><span id="state"></span></div>
+    <div id="hint" class="muted block"></div>
+    <div class="block muted line" id="where"></div>
+    <div class="block muted line" id="last"></div>
+    <div class="block" id="keybox" hidden>
+      <label for="key" id="keylabel"></label>
+      <div class="row"><input id="key" type="password" autocomplete="off" spellcheck="false" /><button id="save"></button></div>
+    </div>
+    <div class="block" id="changebox" hidden><button class="plain" id="change"></button></div>
+    <script>
+      // The window of the Figma Bridge plugin: it asks the server on this computer for the next command, hands it to
+      // code.js (the only part that touches the document) and sends back what it answered.
+      var BASE = 'http://localhost:47821';
+      var client = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      var key = '';
+      var settled = false;
+      var file = '';
+      var page = '';
+      var done = 0;
+      var waiting = {};
+      var $ = function (id) { return document.getElementById(id); };
+      var sleep = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
+
+      // In Portuguese for who has Figma or the system in Portuguese; in English for everyone else.
+      var PT = String(navigator.language || '').toLowerCase().indexOf('pt') === 0;
+      var TEXT = PT
+        ? {
+            starting: 'Iniciando…',
+            keyLabel: 'Chave do Figma Bridge',
+            save: 'Salvar',
+            change: 'Trocar a chave',
+            last: function (command, failed, total) { return 'Último: ' + command + (failed ? ' (erro)' : '') + ' · ' + total + ' no total'; },
+            nokey: ['Falta a chave', 'No terminal, rode "node server/bridge.mjs --pair" na pasta do Figma Bridge: a chave vai para a área de transferência. Cole aqui e salve.'],
+            offline: ['Procurando o servidor…', 'Nenhum agente com o Figma Bridge está aberto neste computador. Esta janela conecta sozinha quando um abrir.'],
+            badkey: ['A chave não confere', 'Rode "node server/bridge.mjs --pair" de novo e cole a chave.'],
+            ready: ['Conectado', 'Os agentes já podem ler e editar este arquivo. Deixe esta janela aberta.'],
+            busy: ['Executando…', ''],
+          }
+        : {
+            starting: 'Starting…',
+            keyLabel: 'Figma Bridge key',
+            save: 'Save',
+            change: 'Change the key',
+            last: function (command, failed, total) { return 'Last: ' + command + (failed ? ' (error)' : '') + ' · ' + total + ' in all'; },
+            nokey: ['The key is missing', 'In a terminal, run "node server/bridge.mjs --pair" in the Figma Bridge folder: the key goes to the clipboard. Paste it here and save.'],
+            offline: ['Looking for the server…', 'No agent with Figma Bridge is running on this computer. This window connects by itself when one starts.'],
+            badkey: ['The key does not match', 'Run "node server/bridge.mjs --pair" again and paste the key.'],
+            ready: ['Connected', 'Agents can now read and edit this file. Keep this window open.'],
+            busy: ['Running…', ''],
+          };
+      var DOTS = { nokey: '', offline: '', badkey: 'bad', ready: 'ready', busy: 'busy' };
+      $('keylabel').textContent = TEXT.keyLabel;
+      $('save').textContent = TEXT.save;
+      $('change').textContent = TEXT.change;
+
+      function show(name, detail) {
+        $('dot').className = 'dot ' + DOTS[name];
+        $('state').textContent = TEXT[name][0];
+        $('hint').textContent = detail || TEXT[name][1];
+        $('keybox').hidden = !(name === 'nokey' || name === 'badkey');
+        $('changebox').hidden = !$('keybox').hidden;
+        $('where').textContent = file ? file + ' · ' + page : '';
+      }
+
+      function send(path, body) {
+        return fetch(BASE + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-bridge-key': key }, body: JSON.stringify(body) });
+      }
+
+      function runInFigma(command) {
+        return new Promise(function (resolve) {
+          waiting[command.id] = resolve;
+          parent.postMessage({ pluginMessage: { type: 'command', id: command.id, command: command.command, params: command.params } }, '*');
+        });
+      }
+
+      async function loop() {
+        for (;;) {
+          if (!settled || !key) {
+            if (settled) show('nokey');
+            await sleep(400);
+            continue;
+          }
+          try {
+            var response = await send('/poll', { client: client, file: file, page: page });
+            if (response.status === 401) {
+              show('badkey');
+              await sleep(3000);
+              continue;
+            }
+            show('ready');
+            if (response.status !== 200) continue;
+            var command = await response.json();
+            show('busy', command.command);
+            // A command may take minutes: the server hears from this window meanwhile, so it knows the plugin is alive.
+            var beat = setInterval(function () { send('/beat', { client: client, file: file, page: page }).catch(function () {}); }, 5000);
+            var result;
+            try {
+              result = await runInFigma(command);
+            } finally {
+              clearInterval(beat);
+            }
+            done += 1;
+            $('last').textContent = TEXT.last(command.command, !result.ok, done);
+            await send('/result', { client: client, file: file, page: page, id: command.id, ok: result.ok, result: result.result, error: result.error });
+            show('ready');
+          } catch (error) {
+            show('offline');
+            await sleep(1500);
+          }
+        }
+      }
+
+      onmessage = function (event) {
+        var message = event.data && event.data.pluginMessage;
+        if (!message) return;
+        if (message.type === 'info') {
+          file = message.file;
+          page = message.page;
+          $('where').textContent = file + ' · ' + page;
+        } else if (message.type === 'settings') {
+          key = message.key || '';
+          settled = true;
+        } else if (message.type === 'result' && waiting[message.id]) {
+          var resolve = waiting[message.id];
+          delete waiting[message.id];
+          resolve(message);
+        }
+      };
+
+      $('save').onclick = function () {
+        var typed = $('key').value.trim();
+        if (!typed) return;
+        key = typed;
+        $('key').value = '';
+        parent.postMessage({ pluginMessage: { type: 'settings', key: key } }, '*');
+        show('offline');
+      };
+      $('change').onclick = function () {
+        key = '';
+        parent.postMessage({ pluginMessage: { type: 'settings', key: '' } }, '*');
+        show('nokey');
+      };
+
+      show('offline', TEXT.starting);
+      parent.postMessage({ pluginMessage: { type: 'ready' } }, '*');
+      loop();
+    </script>
+  </body>
+</html>

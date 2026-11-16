@@ -109,8 +109,8 @@ Ele não julga estilo, espaçamento nem cores, e não vê um espaço vazio sem n
 
 - O servidor só escuta neste computador (`127.0.0.1` e `::1`), nunca na rede.
 - Tudo exige a chave, que fica em `%LOCALAPPDATA%\FigmaBridge\key` no Windows ou em `~/.figma-bridge/key` nos outros sistemas, e é criada na primeira vez. Sem ela, uma página aberta no navegador não consegue mandar comandos para o seu Figma.
-- A chave não vai para o projeto, para logs nem para a conversa com os agentes. Para trocar: apague o arquivo, rode `--pair` de novo e use "Trocar a chave" na janelinha.
-- `figma_run` executa o código que o agente escrever, com o mesmo alcance de um plugin: o arquivo aberto. Não tem acesso a disco nem à rede.
+- O servidor nunca entrega a chave a um agente, e ela não é gravada em projeto nem em log. Ela barra outros programas e páginas da web, não o agente que você conectou: um script que o agente roda no plugin consegue ler o armazenamento do próprio plugin, onde o Figma guarda a chave, como qualquer código de plugin. Para trocar: apague o arquivo, rode `--pair` de novo e use "Trocar a chave" na janelinha.
+- `figma_run` executa o código que o agente escrever, com o mesmo alcance de um plugin: o arquivo aberto. Não tem acesso a disco, e o manifesto do plugin não libera nenhuma rede além do servidor local.
 - O servidor só grava imagens (`saveTo`) dentro da pasta em que o agente trabalha. Para liberar outras pastas, liste-as em `FIGMA_BRIDGE_WRITE_DIRS` para quem inicia o servidor (separadas por `;` no Windows e `:` nos outros). Do disco ele só lê arquivos de imagem, e só os que o agente indicar em `figma_place_image`.
 
 ## Trocar a porta

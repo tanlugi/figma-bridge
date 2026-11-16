@@ -109,8 +109,8 @@ It does not judge style, spacing or colors, and it does not see an empty spot wi
 
 - The server listens on this computer only (`127.0.0.1` and `::1`), never on the network.
 - Everything needs the key, kept in `%LOCALAPPDATA%\FigmaBridge\key` on Windows or `~/.figma-bridge/key` elsewhere, and made on the first run. Without it, a web page open in a browser cannot send commands to your Figma.
-- The key never goes into a project, a log or the agents' conversation. To change it: delete the file, run `--pair` again and use "Change the key" in the plugin's window.
-- `figma_run` runs the code the agent writes, with the reach of a plugin: the open file. It has no disk and no network.
+- The bridge never hands the key to an agent, and the key is not written to a project or a log. It keeps other programs and web pages out, not the agent you connected: a script an agent runs in the plugin can read the plugin's own storage, where Figma keeps the key, as any plugin code can. To change it: delete the file, run `--pair` again and use "Change the key" in the plugin's window.
+- `figma_run` runs the code the agent writes, with the reach of a plugin: the open file. It has no disk, and the plugin's manifest allows no network other than the local bridge.
 - The server only writes pictures (`saveTo`) inside the folder the agent works in. To allow other folders, list them in `FIGMA_BRIDGE_WRITE_DIRS` for whoever starts the server (separated by `;` on Windows, `:` elsewhere). From disk it only reads picture files, and only the ones an agent names in `figma_place_image`.
 
 ## Changing the port

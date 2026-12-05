@@ -24,7 +24,17 @@ export const DEFAULT_PORT = 47821;
 const POLL_MS = 25_000;
 /** A plugin that neither polls nor beats for this long is gone. */
 const GONE_MS = 40_000;
+/**
+ * The same, while it works on a command. Its window beats from a worker, which keeps its pace with Figma in the
+ * background; when it has to beat with its own timers, Figma in the background slows those down to one a minute.
+ * A window that really closes says so (/bye), so this long wait is only for a Figma that stops answering.
+ */
+const BUSY_GONE_MS = 180_000;
 const MAX_BODY = 96 * 1024 * 1024;
+/** The body of a /bye: a client id and the key. */
+const MAX_BYE = 4 * 1024;
+/** How many closed windows the hub remembers, so a beat that arrives after the window said goodbye cannot bring it back. */
+const MAX_CLOSED = 256;
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 export class BridgeError extends Error {
@@ -76,13 +86,13 @@ function send(res, status, body) {
   res.end(text);
 }
 
-function readJson(req) {
+function readJson(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(new BridgeError('too_large', 'The message is too large.'));
         req.destroy();
         return;
@@ -100,13 +110,15 @@ function readJson(req) {
   });
 }
 
-export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
-  /** client id -> { id, file, page, seenAt, waiting, pollTimer, queue, running } */
+export function createHub({ key, pluginWaitMs = 12_000, goneMs = GONE_MS, busyGoneMs = BUSY_GONE_MS, sweepMs = 5_000, log = () => {} }) {
+  /** client id -> { id, file, page, seenAt, waiting, pollTimer, queue, running, working } */
   const plugins = new Map();
   /** job id -> job */
   const jobs = new Map();
   /** Calls waiting for a plugin to show up. */
   const waiters = new Set();
+  /** The client ids of the windows that said they closed. A window makes a new id each time it opens. */
+  const closed = new Set();
   const servers = [];
   let sweep;
 
@@ -116,10 +128,12 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
     return a.length === b.length && timingSafeEqual(a, b);
   };
 
-  const alive = (plugin, now = Date.now()) => Boolean(plugin.waiting) || now - plugin.seenAt < GONE_MS;
+  // `working`: it took a command and has not answered or asked again. Its own job may have timed out here meanwhile;
+  // Figma is still at it.
+  const alive = (plugin, now = Date.now()) => Boolean(plugin.waiting) || now - plugin.seenAt < (plugin.working ? busyGoneMs : goneMs);
 
   function describe() {
-    return [...plugins.values()].filter((plugin) => alive(plugin)).map((plugin) => ({ file: plugin.file, page: plugin.page, busy: Boolean(plugin.running), queued: plugin.queue.length }));
+    return [...plugins.values()].filter((plugin) => alive(plugin)).map((plugin) => ({ file: plugin.file, page: plugin.page, busy: plugin.working, queued: plugin.queue.length }));
   }
 
   /** The plugin a call goes to: the file asked for, else the only one, else the one that showed up last. */
@@ -171,6 +185,7 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
     if (!plugin.waiting || plugin.running || plugin.queue.length === 0) return;
     const job = plugin.queue.shift();
     plugin.running = job;
+    plugin.working = true;
     const res = plugin.waiting;
     plugin.waiting = null;
     clearTimeout(plugin.pollTimer);
@@ -210,9 +225,10 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
   function seen(body) {
     const id = String(body.client ?? '');
     if (!id) throw new BridgeError('bad_request', 'No client id.');
+    if (closed.has(id)) throw new BridgeError('closed', 'This window said it closed: it must start over with a new client id.');
     let plugin = plugins.get(id);
     if (!plugin) {
-      plugin = { id, file: '', page: '', seenAt: 0, joinedAt: Date.now(), waiting: null, pollTimer: undefined, queue: [], running: null };
+      plugin = { id, file: '', page: '', seenAt: 0, joinedAt: Date.now(), waiting: null, pollTimer: undefined, queue: [], running: null, working: false };
       plugins.set(id, plugin);
       log(`plugin connected: ${String(body.file ?? '')}`);
     }
@@ -222,16 +238,35 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
     return plugin;
   }
 
+  /** The window is closing (the plugin was closed or reloaded): it is dropped now, not when its beats stop. */
+  async function bye(req, res) {
+    const body = (await readJson(req, MAX_BYE)) ?? {};
+    // A beacon can carry no header of its own: its key comes in the body.
+    if (!sameKey(req.headers['x-bridge-key']) && !sameKey(body.key)) return send(res, 401, { error: 'bad_key' });
+    const id = String(body.client ?? '');
+    if (!id) throw new BridgeError('bad_request', 'No client id.');
+    closed.add(id);
+    if (closed.size > MAX_CLOSED) closed.delete(closed.values().next().value);
+    const plugin = plugins.get(id);
+    if (plugin) {
+      log(`plugin closed: ${plugin.file}`);
+      drop(plugin, 'The plugin was closed.');
+    }
+    return send(res, 200, {});
+  }
+
   async function handle(req, res) {
     try {
       if (req.method === 'OPTIONS') return send(res, 204);
-      if (!sameKey(req.headers['x-bridge-key'])) return send(res, 401, { error: 'bad_key' });
       const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+      if (req.method === 'POST' && path === '/bye') return await bye(req, res);
+      if (!sameKey(req.headers['x-bridge-key'])) return send(res, 401, { error: 'bad_key' });
       if (req.method === 'GET' && path === '/status') return send(res, 200, { bridge: VERSION, plugins: describe() });
       if (req.method !== 'POST') return send(res, 404, { error: 'not_found' });
       const body = await readJson(req);
       if (path === '/poll') {
         const plugin = seen(body);
+        plugin.working = false;
         // It asks again while a command was out: it lost it (the plugin was reloaded).
         if (plugin.running) finish(plugin.running, new BridgeError('plugin_closed', 'The plugin was restarted in the middle of the command.'));
         if (plugin.waiting) send(plugin.waiting, 204);
@@ -255,6 +290,7 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
       }
       if (path === '/result') {
         const plugin = seen(body);
+        plugin.working = false;
         const job = jobs.get(String(body.id ?? ''));
         if (job && job.plugin === plugin) finish(job, body.ok ? null : new BridgeError('plugin_error', String(body.error ?? 'The plugin failed.')), body.result);
         return send(res, 200, {});
@@ -269,7 +305,8 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
       }
       return send(res, 404, { error: 'not_found' });
     } catch (error) {
-      return send(res, error?.code === 'too_large' ? 413 : 400, { error: String(error?.message ?? error) });
+      const status = error?.code === 'too_large' ? 413 : error?.code === 'closed' ? 410 : 400;
+      return send(res, status, { error: String(error?.message ?? error) });
     }
   }
 
@@ -302,8 +339,11 @@ export function createHub({ key, pluginWaitMs = 12_000, log = () => {} }) {
     }
     sweep = setInterval(() => {
       const now = Date.now();
-      for (const plugin of [...plugins.values()]) if (!alive(plugin, now)) drop(plugin, 'The plugin was closed.');
-    }, 5_000);
+      for (const plugin of [...plugins.values()]) {
+        if (alive(plugin, now)) continue;
+        drop(plugin, plugin.working ? 'The plugin stopped answering in the middle of a command: it was closed, or Figma is stuck. That command may still finish there.' : 'The plugin was closed.');
+      }
+    }, sweepMs);
     sweep.unref();
     return taken;
   }
@@ -356,13 +396,13 @@ function post(port, key, path, body, method = 'POST') {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export function createBridge({ port = DEFAULT_PORT, key, pluginWaitMs, log = () => {} }) {
+export function createBridge({ port = DEFAULT_PORT, key, log = () => {}, ...timing }) {
   let hub = null;
   let taken = port;
 
   async function becomeHub() {
     if (hub) return true;
-    const candidate = createHub({ key, pluginWaitMs, log });
+    const candidate = createHub({ key, log, ...timing });
     try {
       taken = await candidate.listen(port);
     } catch (error) {

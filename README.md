@@ -66,6 +66,7 @@ args = ["/path/to/figma-bridge/server/bridge.mjs"]
 ## Day to day
 
 - Open the file in Figma and run `Plugins › Development › Figma Bridge`. **Its window must stay open** while the agents work.
+- Figma may be in the background, covered or minimized: a long command still finishes and its answer reaches the agent. Closing the plugin's window (or reloading the plugin) is noticed at once, and the command it was running ends with "The plugin was closed."
 - The dot turns green when an agent with Figma Bridge is running. With none, it says it is looking for the server and connects by itself later.
 - From a terminal: `node server/bridge.mjs --status`.
 - What the agents change shows in the file at once and is yours to undo with Ctrl+Z, one step per command.

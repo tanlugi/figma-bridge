@@ -193,6 +193,60 @@ test('a command that takes too long ends with a timeout the agent can read', asy
   }
 });
 
+test('a plugin quiet in the middle of a long command is kept for the longer wait, and dropped after it', async () => {
+  // Figma in the background slows the window's timers down, so its beats may not come. Short times stand for the real ones.
+  const bridge = createBridge({ port: 0, key: KEY, pluginWaitMs: 2_000, goneMs: 100, busyGoneMs: 1_000, sweepMs: 20 });
+  await bridge.start();
+  const plugin = fakePlugin(bridge.port(), async (command) => {
+    await sleep(command.params.ms);
+    return { text: `slept ${command.params.ms}` };
+  });
+  try {
+    // Five times longer than an idle plugin may be quiet, and not one beat: it is still there when it answers.
+    const long = bridge.call('run', { ms: 500 });
+    await sleep(250);
+    assert.deepEqual((await bridge.status()).plugins.map((entry) => [entry.file, entry.busy]), [['Design System', true]]);
+    assert.deepEqual(await long, { text: 'slept 500' });
+    // Quiet for longer than that: the agent hears that it stopped answering, not that it was closed.
+    await assert.rejects(bridge.call('run', { ms: 1_600 }), /stopped answering in the middle of a command/);
+  } finally {
+    await plugin.stop();
+    await bridge.close();
+  }
+});
+
+test('a window that says it closed is dropped at once, even in the middle of a command, and only with the key', async () => {
+  const bridge = createBridge({ port: 0, key: KEY, pluginWaitMs: 2_000 });
+  await bridge.start();
+  const base = `http://127.0.0.1:${bridge.port()}`;
+  const client = 'window-1';
+  const post = (path, body) => fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-bridge-key': KEY }, body: JSON.stringify({ client, file: 'Design System', page: 'Page 1', ...body }) });
+  // As the window sends it: a beacon of plain text, with no header of its own and the key in the body.
+  const bye = (body) => fetch(`${base}/bye`, { method: 'POST', headers: { 'content-type': 'text/plain;charset=UTF-8' }, body: JSON.stringify(body) });
+  try {
+    const poll = post('/poll', {});
+    // Its failure may come before the assertion below is waiting for it.
+    const running = bridge.call('run', { code: 'a long loop' });
+    running.catch(() => {});
+    assert.equal((await (await poll).json()).command, 'run');
+    assert.equal((await bye({ client, key: 'wrong' })).status, 401);
+    assert.equal((await bye({ client })).status, 401);
+    assert.deepEqual((await bridge.status()).plugins.map((entry) => entry.file), ['Design System']);
+    // The plugin would otherwise be kept for 40 s, and for minutes while it works.
+    const started = Date.now();
+    assert.equal((await bye({ client, key: KEY })).status, 200);
+    await assert.rejects(running, /The plugin was closed\./);
+    assert.ok(Date.now() - started < 1_000);
+    assert.deepEqual((await bridge.status()).plugins, []);
+    // A beat already on its way does not bring it back; a window that is still there starts over with a new id.
+    assert.equal((await post('/beat', {})).status, 410);
+    assert.deepEqual((await bridge.status()).plugins, []);
+    assert.equal((await bye({ client, key: KEY })).status, 200);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test('the answer of a script: its value, its log lines and its pictures', () => {
   assert.deepEqual(toContent({ value: { created: ['1:9'] }, logs: ['one', 'two'], images: [{ id: '1:9', name: 'Card', width: 10, height: 20, mime: 'image/png', data: 'QQ==' }] }), [
     { type: 'text', text: '{\n  "created": [\n    "1:9"\n  ]\n}\n\nlog:\none\ntwo' },

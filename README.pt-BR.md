@@ -66,6 +66,7 @@ args = ["/caminho/para/figma-bridge/server/bridge.mjs"]
 ## No dia a dia
 
 - Abra o arquivo no Figma e rode `Plugins › Development › Figma Bridge`. **A janelinha precisa ficar aberta** enquanto os agentes trabalham.
+- O Figma pode ficar em segundo plano, encoberto ou minimizado: um comando longo termina e a resposta chega ao agente. Fechar a janelinha (ou recarregar o plugin) é percebido na hora, e o comando que estava rodando termina com "The plugin was closed."
 - A bolinha fica verde quando algum agente com o Figma Bridge está aberto. Sem nenhum, ela diz que está procurando o servidor e conecta sozinha depois.
 - Para conferir pelo terminal: `node server/bridge.mjs --status`.
 - O que os agentes mudam aparece na hora no arquivo e é seu para desfazer com Ctrl+Z, um passo por comando.

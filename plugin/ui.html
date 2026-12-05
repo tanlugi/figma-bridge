@@ -30,11 +30,30 @@
       <div class="row"><input id="key" type="password" autocomplete="off" spellcheck="false" /><button id="save"></button></div>
     </div>
     <div class="block" id="changebox" hidden><button class="plain" id="change"></button></div>
+    <script id="beater" type="text/worker">
+      // Runs in a worker: tells the server the window is alive while a command runs. A worker's timers keep their pace
+      // when Figma is in the background, where the window's own slow down to one a minute.
+      var timer = null;
+      onmessage = function (event) {
+        clearInterval(timer);
+        timer = null;
+        var beat = event.data;
+        if (!beat) return;
+        timer = setInterval(function () {
+          fetch(beat.url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-bridge-key': beat.key }, body: beat.body }).then(
+            function (response) { if (!response.ok) postMessage('missed'); },
+            function () { postMessage('missed'); }
+          );
+        }, beat.every);
+      };
+    </script>
     <script>
       // The window of the Figma Bridge plugin: it asks the server on this computer for the next command, hands it to
       // code.js (the only part that touches the document) and sends back what it answered.
       var BASE = 'http://localhost:47821';
-      var client = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      var BEAT_MS = 5000;
+      var newClient = function () { return Math.random().toString(36).slice(2) + Date.now().toString(36); };
+      var client = newClient();
       var key = '';
       var settled = false;
       var file = '';
@@ -96,6 +115,62 @@
         });
       }
 
+      // A command may take minutes: meanwhile the server hears from this window, so it knows the plugin is alive.
+      // The worker beats; when it cannot start or cannot reach the server, the window beats with its own timers too.
+      var beater = startBeater();
+      var beatBody = null;
+      var windowBeat = null;
+
+      function startBeater() {
+        try {
+          var worker = new Worker(URL.createObjectURL(new Blob([$('beater').textContent], { type: 'text/javascript' })));
+          worker.onmessage = function () { beatFromWindow(); };
+          worker.onerror = function () {
+            beater = null;
+            beatFromWindow();
+          };
+          return worker;
+        } catch (error) {
+          return null;
+        }
+      }
+
+      function startBeats() {
+        beatBody = { client: client, file: file, page: page };
+        if (beater) beater.postMessage({ url: BASE + '/beat', key: key, body: JSON.stringify(beatBody), every: BEAT_MS });
+        else beatFromWindow();
+      }
+
+      function beatFromWindow() {
+        if (!beatBody || windowBeat) return;
+        var body = beatBody;
+        windowBeat = setInterval(function () { send('/beat', body).catch(function () {}); }, BEAT_MS);
+      }
+
+      function stopBeats() {
+        beatBody = null;
+        if (beater) beater.postMessage(null);
+        clearInterval(windowBeat);
+        windowBeat = null;
+      }
+
+      // Closed or reloaded: the server hears it now, and does not wait for the beats to stop. A beacon still leaves
+      // while the window goes away, but carries no header of its own: the key goes in the body.
+      var saidBye = false;
+      function bye() {
+        if (saidBye || !key) return;
+        saidBye = true;
+        var body = JSON.stringify({ client: client, key: key });
+        try {
+          if (navigator.sendBeacon && navigator.sendBeacon(BASE + '/bye', body)) return;
+        } catch (error) {}
+        try {
+          fetch(BASE + '/bye', { method: 'POST', body: body, keepalive: true }).catch(function () {});
+        } catch (error) {}
+      }
+      addEventListener('pagehide', bye);
+      addEventListener('unload', bye);
+
       async function loop() {
         for (;;) {
           if (!settled || !key) {
@@ -110,17 +185,22 @@
               await sleep(3000);
               continue;
             }
+            if (response.status === 410) {
+              // The server was told this window closed, and it is still here: it starts over as a new one.
+              client = newClient();
+              saidBye = false;
+              continue;
+            }
             show('ready');
             if (response.status !== 200) continue;
             var command = await response.json();
             show('busy', command.command);
-            // A command may take minutes: the server hears from this window meanwhile, so it knows the plugin is alive.
-            var beat = setInterval(function () { send('/beat', { client: client, file: file, page: page }).catch(function () {}); }, 5000);
             var result;
+            startBeats();
             try {
               result = await runInFigma(command);
             } finally {
-              clearInterval(beat);
+              stopBeats();
             }
             done += 1;
             $('last').textContent = TEXT.last(command.command, !result.ok, done);
